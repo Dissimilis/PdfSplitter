@@ -11,3 +11,4 @@ third_party/
 
 # App output folders created during manual testing
 OutputPdfs/
+dist/
