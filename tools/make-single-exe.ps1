@@ -17,6 +17,33 @@ if (-not (Test-Path $sfx)) {
     7z e -y -o"$env:TEMP" "$env:TEMP\lzma.7z" 'bin\7zSD.sfx' | Out-Null
 }
 
+# CRITICAL: the raw stub has no manifest, so Windows installer-detection heuristics
+# auto-elevate it via UAC — and the app inherits elevation, breaking file pickers.
+# Embed an asInvoker manifest so the packaged app runs with normal user rights.
+$sfxPatched = Join-Path $env:TEMP '7zSD-asinvoker.sfx'
+if (-not (Test-Path $sfxPatched)) {
+    $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter mt.exe |
+        Where-Object FullName -match 'x64' | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $mt) { throw 'mt.exe not found (Windows SDK required)' }
+    $manifest = Join-Path $env:TEMP 'asinvoker.manifest'
+    @'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+'@ | Set-Content $manifest -Encoding utf8
+    Copy-Item $sfx $sfxPatched -Force
+    & $mt -nologo -manifest $manifest -outputresource:"$sfxPatched;#1"
+    if ($LASTEXITCODE -ne 0) { throw 'mt.exe failed to embed manifest' }
+}
+$sfx = $sfxPatched
+
 # Stage a copy trimmed to the languages we care about.
 $stage = Join-Path $env:TEMP 'pdfsplitter-stage'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }

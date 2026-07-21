@@ -154,24 +154,39 @@ namespace winrt::PdfSplitterApp::implementation
         auto lifetime = get_strong();
         try
         {
-            Windows::Storage::Pickers::FileOpenPicker picker;
-            picker.FileTypeFilter().Append(L".pdf");
-
-            auto windowNative = this->try_as<::IWindowNative>();
-            if (!windowNative) co_return;
+            // Win32 IFileOpenDialog instead of WinRT FileOpenPicker: the WinRT
+            // picker fails with E_FAIL when the process runs elevated.
             HWND hwnd{};
-            winrt::check_hresult(windowNative->get_WindowHandle(&hwnd));
-            winrt::check_hresult(picker.as<::IInitializeWithWindow>()->Initialize(hwnd));
+            if (auto native = this->try_as<::IWindowNative>())
+                winrt::check_hresult(native->get_WindowHandle(&hwnd));
 
-            auto file = co_await picker.PickSingleFileAsync();
-            if (file)
-                LoadPdfAsync(std::filesystem::path{std::wstring{file.Path()}});
+            winrt::com_ptr<IFileOpenDialog> dialog;
+            winrt::check_hresult(::CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                                    CLSCTX_INPROC_SERVER,
+                                                    IID_PPV_ARGS(dialog.put())));
+            static constexpr COMDLG_FILTERSPEC filter[] = {{L"PDF documents", L"*.pdf"}};
+            winrt::check_hresult(dialog->SetFileTypes(1, filter));
+            winrt::check_hresult(dialog->SetTitle(L"Open PDF"));
+
+            const HRESULT hr = dialog->Show(hwnd);
+            if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) co_return;
+            winrt::check_hresult(hr);
+
+            winrt::com_ptr<IShellItem> item;
+            winrt::check_hresult(dialog->GetResult(item.put()));
+            PWSTR psz{};
+            winrt::check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH, &psz));
+            std::filesystem::path path{psz};
+            ::CoTaskMemFree(psz);
+
+            LoadPdfAsync(std::move(path));
         }
         catch (winrt::hresult_error const& e)
         {
             // An unhandled exception in fire_and_forget terminates the process.
             StatusText().Text(e.message());
         }
+        co_return;
     }
 
     void MainWindow::OnDragOver(
