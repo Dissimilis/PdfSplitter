@@ -38,6 +38,7 @@ namespace winrt::PdfSplitterApp::implementation
     private:
         winrt::fire_and_forget LoadPdfAsync(std::filesystem::path path);
         void UpdateHighlights();
+        void SetInitialWindowPlacement();
 
         std::filesystem::path m_sourcePath;
         int m_pageCount = 0;

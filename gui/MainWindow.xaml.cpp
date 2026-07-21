@@ -116,6 +116,36 @@ namespace winrt::PdfSplitterApp::implementation
     {
         InitializeComponent();
         Title(L"PDF Splitter");
+        SetInitialWindowPlacement();
+    }
+
+    // ~70% of the monitor's work area, DPI-aware clamps, centered — so the app
+    // opens at a sensible size on any resolution instead of the WinUI default.
+    void MainWindow::SetInitialWindowPlacement()
+    {
+        auto appWindow = AppWindow();
+        if (!appWindow) return;
+
+        const auto area = Microsoft::UI::Windowing::DisplayArea::GetFromWindowId(
+            appWindow.Id(), Microsoft::UI::Windowing::DisplayAreaFallback::Nearest);
+        const auto work = area.WorkArea();
+
+        double scale = 1.0;
+        HWND hwnd{};
+        if (auto native = this->try_as<::IWindowNative>();
+            native && SUCCEEDED(native->get_WindowHandle(&hwnd)))
+            scale = ::GetDpiForWindow(hwnd) / 96.0;
+
+        const auto clampPx = [scale](double fraction, int32_t avail, int minDip, int maxDip) {
+            return std::clamp(static_cast<int32_t>(avail * fraction),
+                              std::min(avail, static_cast<int32_t>(minDip * scale)),
+                              static_cast<int32_t>(maxDip * scale));
+        };
+        const int32_t w = clampPx(0.70, work.Width, 640, 1100);
+        const int32_t h = clampPx(0.80, work.Height, 560, 950);
+
+        appWindow.MoveAndResize({work.X + (work.Width - w) / 2,
+                                 work.Y + (work.Height - h) / 2, w, h});
     }
 
     winrt::fire_and_forget MainWindow::OnOpenClicked(
