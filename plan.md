@@ -66,7 +66,9 @@ $pdfiumDir = Join-Path $root 'third_party\pdfium'
 if (-not (Test-Path (Join-Path $pdfiumDir 'bin\pdfium.dll'))) {
     New-Item -ItemType Directory -Force $pdfiumDir | Out-Null
     $tgz = Join-Path $env:TEMP 'pdfium-win-x64.tgz'
-    curl.exe -sL -o $tgz https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz
+    # Starts at latest; pinned to an exact release in the step below after the first fetch.
+    $pdfiumUrl = 'https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz'
+    curl.exe -sL -o $tgz $pdfiumUrl
     tar -xzf $tgz -C $pdfiumDir
     Remove-Item $tgz
     Write-Host "PDFium fetched -> $pdfiumDir"
@@ -87,6 +89,8 @@ foreach ($f in 'catch_amalgamated.hpp', 'catch_amalgamated.cpp') {
 Run: `powershell -ExecutionPolicy Bypass -File tools\get-deps.ps1`
 Expected: `third_party\pdfium\bin\pdfium.dll`, `third_party\pdfium\lib\pdfium.dll.lib`, `third_party\pdfium\include\fpdfview.h`, and both `tests\catch2\catch_amalgamated.*` files exist. (If the tgz layout differs, adjust paths in CMakeLists accordingly — check with `Get-ChildItem -Recurse third_party\pdfium -Depth 1`.)
 
+Then pin the PDFium version for reproducibility: read `third_party\pdfium\VERSION` (it records the fetched build, e.g. `BUILD=7442`), and edit `$pdfiumUrl` in `get-deps.ps1` from `releases/latest/download/pdfium-win-x64.tgz` to `releases/download/chromium%2F<BUILD>/pdfium-win-x64.tgz` using that build number, so future clean fetches get the same binaries.
+
 - [ ] **Step 3: Write `CMakeLists.txt`**
 
 ```cmake
@@ -96,6 +100,7 @@ project(PdfSplitter CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_compile_options(/utf-8)   # sources are UTF-8; needed for non-ASCII string literals in tests
 
 set(PDFIUM_DIR ${CMAKE_SOURCE_DIR}/third_party/pdfium)
 
@@ -211,10 +216,13 @@ TEST_CASE("mixed groups with spaces") {
     REQUIRE(r.groups == Groups{{1, 3}, {7, 7}, {10, 12}});
 }
 
-TEST_CASE("trailing comma is tolerated") {
+TEST_CASE("empty tokens are tolerated") {
+    // Deliberate leniency: the GUI parses on every keystroke, so transient states
+    // like "1," or "1,,2" must not flash errors at the user.
     auto r = ParsePageRanges("1-2,", 12);
     REQUIRE(r.ok());
     REQUIRE(r.groups == Groups{{1, 2}});
+    CHECK(ParsePageRanges("1,,2", 12).ok());
 }
 
 TEST_CASE("duplicates are allowed") {
@@ -460,6 +468,7 @@ double GetPageWidth(const std::filesystem::path& path, int pageIndex);  // -1 on
 
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <vector>
 
 namespace testpdf {
@@ -490,21 +499,26 @@ std::vector<char> ReadAll(const std::filesystem::path& p) {
 void MakeTestPdf(const std::filesystem::path& path, int pageCount) {
     pdfsplit::EnsurePdfiumInitialized();
     FPDF_DOCUMENT doc = FPDF_CreateNewDocument();
+    if (!doc) throw std::runtime_error("MakeTestPdf: FPDF_CreateNewDocument failed");
     for (int i = 0; i < pageCount; ++i) {
         FPDF_PAGE page = FPDFPage_New(doc, i, 100.0 + i, 200.0);
-        FPDFPage_GenerateContent(page);
+        if (!page || !FPDFPage_GenerateContent(page))
+            throw std::runtime_error("MakeTestPdf: page creation failed");
         FPDF_ClosePage(page);
     }
     FileWriter writer(path);
-    FPDF_SaveAsCopy(doc, &writer, FPDF_NO_INCREMENTAL);
+    const bool saved =
+        writer.stream && FPDF_SaveAsCopy(doc, &writer, FPDF_NO_INCREMENTAL);
+    writer.stream.flush();
     FPDF_CloseDocument(doc);
+    if (!saved || !writer.stream.good())
+        throw std::runtime_error("MakeTestPdf: saving failed");
 }
 
 int GetPageCount(const std::filesystem::path& path) {
     pdfsplit::EnsurePdfiumInitialized();
     auto bytes = ReadAll(path);
-    FPDF_DOCUMENT doc =
-        FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
     if (!doc) return -1;
     const int count = FPDF_GetPageCount(doc);
     FPDF_CloseDocument(doc);
@@ -514,8 +528,7 @@ int GetPageCount(const std::filesystem::path& path) {
 double GetPageWidth(const std::filesystem::path& path, int pageIndex) {
     pdfsplit::EnsurePdfiumInitialized();
     auto bytes = ReadAll(path);
-    FPDF_DOCUMENT doc =
-        FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
     if (!doc) return -1;
     double width = -1;
     if (FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex)) {
@@ -561,8 +574,9 @@ TEST_CASE("GetPdfPageCount returns the page count") {
 }
 
 TEST_CASE("GetPdfPageCount reports a missing file") {
+    const auto dir = FreshDir("missing");  // exists and is empty
     std::string err;
-    CHECK(GetPdfPageCount("Z:/does/not/exist.pdf", err) == -1);
+    CHECK(GetPdfPageCount(dir / "nope" / "missing.pdf", err) == -1);
     CHECK_FALSE(err.empty());
 }
 
@@ -617,15 +631,22 @@ add_executable(tests
 namespace pdfsplit {
 namespace {
 
+// UTF-8 for error messages; .string() would use the ANSI codepage and can
+// throw/mangle on non-ASCII filenames.
+std::string PathToUtf8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
 std::vector<char> ReadFileBytes(const std::filesystem::path& p, std::string& error) {
     std::ifstream f(p, std::ios::binary);
     if (!f) {
-        error = "Cannot open file: " + p.string();
+        error = "Cannot open file: " + PathToUtf8(p);
         return {};
     }
     std::vector<char> bytes{std::istreambuf_iterator<char>(f),
                             std::istreambuf_iterator<char>()};
-    if (bytes.empty()) error = "File is empty: " + p.string();
+    if (bytes.empty()) error = "File is empty: " + PathToUtf8(p);
     return bytes;
 }
 
@@ -649,8 +670,7 @@ int GetPdfPageCount(const std::filesystem::path& pdf, std::string& error) {
     EnsurePdfiumInitialized();
     const auto bytes = ReadFileBytes(pdf, error);
     if (!error.empty()) return -1;
-    FPDF_DOCUMENT doc =
-        FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
     if (!doc) {
         error = LoadErrorText();
         return -1;
@@ -777,17 +797,23 @@ std::string GroupToRangeString(const PageRange& g) {
                : std::to_string(g.first) + "-" + std::to_string(g.last);
 }
 
-// {2,3} -> "_p2-3", {7,7} -> "_p7"
+// {2,3} -> "_p2-3", {7,7} -> "_p7" (always ASCII)
 std::string GroupFileSuffix(const PageRange& g) {
     return "_p" + GroupToRangeString(g);
 }
 
+// ASCII only — for the digit/dash suffixes above, never for user filenames.
+std::wstring Widen(const std::string& ascii) {
+    return std::wstring(ascii.begin(), ascii.end());
+}
+
 // dir/baseName.pdf, or dir/baseName_2.pdf, _3.pdf, ... if taken.
+// Wide throughout so non-ASCII source names survive intact.
 std::filesystem::path UniqueOutputPath(const std::filesystem::path& dir,
-                                       const std::string& baseName) {
-    auto candidate = dir / (baseName + ".pdf");
+                                       const std::wstring& baseName) {
+    auto candidate = dir / (baseName + L".pdf");
     for (int i = 2; std::filesystem::exists(candidate); ++i)
-        candidate = dir / (baseName + "_" + std::to_string(i) + ".pdf");
+        candidate = dir / (baseName + L"_" + std::to_wstring(i) + L".pdf");
     return candidate;
 }
 
@@ -803,10 +829,12 @@ bool SavePages(FPDF_DOCUMENT source, const std::string& pageRange,
     if (ok) {
         FileWriter writer(outFile);
         ok = writer.stream && FPDF_SaveAsCopy(dest, &writer, FPDF_NO_INCREMENTAL);
+        writer.stream.flush();          // surface buffered-write failures (disk full etc.)
+        ok = ok && writer.stream.good();
     }
     FPDF_CloseDocument(dest);
     if (!ok) {
-        error = "Failed to write " + outFile.string();
+        error = "Failed to write " + PathToUtf8(outFile);
         std::error_code ec;
         std::filesystem::remove(outFile, ec);
     }
@@ -831,8 +859,7 @@ SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
 
     const auto bytes = ReadFileBytes(sourcePdf, result.error);
     if (!result.error.empty()) return result;
-    FPDF_DOCUMENT source =
-        FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    FPDF_DOCUMENT source = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
     if (!source) {
         result.error = LoadErrorText();
         return result;
@@ -841,12 +868,12 @@ SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
     std::error_code ec;
     std::filesystem::create_directories(outputDir, ec);
     if (ec) {
-        result.error = "Cannot create output folder: " + outputDir.string();
+        result.error = "Cannot create output folder: " + PathToUtf8(outputDir);
         FPDF_CloseDocument(source);
         return result;
     }
 
-    const std::string stem = sourcePdf.stem().string();
+    const std::wstring stem = sourcePdf.stem().wstring();
 
     if (mode == SplitMode::SingleFile) {
         std::string ranges;
@@ -854,16 +881,22 @@ SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
             if (!ranges.empty()) ranges += ",";
             ranges += GroupToRangeString(g);
         }
-        const auto outFile = UniqueOutputPath(outputDir, stem + "_extracted");
+        const auto outFile = UniqueOutputPath(outputDir, stem + L"_extracted");
         if (SavePages(source, ranges, outFile, result.error))
             result.createdFiles.push_back(outFile);
     } else {
         for (const auto& g : groups) {
-            const auto outFile = UniqueOutputPath(outputDir, stem + GroupFileSuffix(g));
+            const auto outFile =
+                UniqueOutputPath(outputDir, stem + Widen(GroupFileSuffix(g)));
             if (!SavePages(source, GroupToRangeString(g), outFile, result.error)) break;
             result.createdFiles.push_back(outFile);
         }
     }
+
+    // Don't hide a partial extraction: earlier groups' files stay on disk by design.
+    if (!result.error.empty() && !result.createdFiles.empty())
+        result.error += " (" + std::to_string(result.createdFiles.size()) +
+                        " file(s) were already written before the failure)";
 
     FPDF_CloseDocument(source);
     return result;
@@ -931,6 +964,18 @@ TEST_CASE("existing output names get numeric suffixes") {
     const auto third = SplitPdf(pdf, {{2, 3}}, SplitMode::SeparateFiles, out);
     REQUIRE(third.ok());
     REQUIRE(third.createdFiles == std::vector<fs::path>{out / "src_p2-3_3.pdf"});
+}
+
+TEST_CASE("non-ASCII source names are preserved in output names") {
+    const auto dir = FreshDir("unicode");
+    const auto pdf = dir / L"ąžuolas.pdf";   // needs /utf-8 compile flag (set in Task 1)
+    testpdf::MakeTestPdf(pdf, 2);
+    const auto out = dir / "OutputPdfs";
+
+    const auto res = SplitPdf(pdf, {{1, 1}}, SplitMode::SeparateFiles, out);
+
+    REQUIRE(res.ok());
+    REQUIRE(res.createdFiles == std::vector<fs::path>{out / L"ąžuolas_p1.pdf"});
 }
 ```
 
@@ -1119,6 +1164,9 @@ Note for the implementer: this project is hand-authored (no VS template run). If
     <AppxPackage>false</AppxPackage>
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <AppContainerApplication>false</AppContainerApplication>
+    <DesktopCompatible>true</DesktopCompatible>
+    <DefaultLanguage>en-US</DefaultLanguage>
     <ApplicationType>Windows Store</ApplicationType>
     <ApplicationTypeRevision>10.0</ApplicationTypeRevision>
     <WindowsTargetPlatformVersion>10.0.22621.0</WindowsTargetPlatformVersion>
@@ -1152,6 +1200,16 @@ Note for the implementer: this project is hand-authored (no VS template run). If
     </ClCompile>
     <Link>
       <AdditionalDependencies>$(ProjectDir)..\third_party\pdfium\lib\pdfium.dll.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <!-- Hybrid CRT: static VC runtime + OS universal CRT, so Release builds run
+       without the VC++ redistributable (matches the self-contained goal). -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalOptions>%(AdditionalOptions) /DEFAULTLIB:ucrt.lib /NODEFAULTLIB:libucrt.lib</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -1426,6 +1484,7 @@ namespace winrt::PdfSplitterApp::implementation
 
         std::filesystem::path m_sourcePath;
         int m_pageCount = 0;
+        uint32_t m_loadGeneration = 0;  // bumps on every LoadPdfAsync; stale loads bail out
         std::vector<pdfsplit::PageRange> m_groups;  // last valid parse
         std::vector<winrt::Microsoft::UI::Xaml::Controls::Border> m_thumbBorders;
         std::filesystem::path m_lastOutputDir;
@@ -1527,7 +1586,19 @@ namespace
         std::vector<uint8_t> bgra;
     };
 
-    // Renders every page at targetWidth px wide. Call on a background thread only.
+    // A blank white thumbnail; stands in for pages that fail to render so the
+    // grid always has exactly one entry per PDF page (highlighting relies on this).
+    RenderedPage BlankPage(int w, int h)
+    {
+        RenderedPage rp;
+        rp.width = w;
+        rp.height = h;
+        rp.bgra.assign(static_cast<size_t>(w) * h * 4, 0xFF);
+        return rp;
+    }
+
+    // Renders every page at targetWidth px wide — always exactly pageCount entries.
+    // Call on a background thread only.
     std::vector<RenderedPage> RenderThumbnails(const std::filesystem::path& path,
                                                int targetWidth, std::string& error)
     {
@@ -1539,19 +1610,25 @@ namespace
         std::vector<char> bytes{std::istreambuf_iterator<char>(f),
                                 std::istreambuf_iterator<char>()};
 
-        FPDF_DOCUMENT doc =
-            FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+        FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
         if (!doc) { error = "Could not open the PDF."; return out; }
 
         const int count = FPDF_GetPageCount(doc);
+        const int fallbackH = targetWidth * 4 / 3;
         for (int i = 0; i < count; ++i)
         {
             FPDF_PAGE page = FPDF_LoadPage(doc, i);
-            if (!page) continue;
+            if (!page)
+            {
+                out.push_back(BlankPage(targetWidth, fallbackH));
+                continue;
+            }
             const double pw = FPDF_GetPageWidthF(page);
             const double ph = FPDF_GetPageHeightF(page);
             const int w = targetWidth;
-            const int h = std::max(1, static_cast<int>(ph / pw * targetWidth));
+            const int h = (pw > 0 && ph > 0)
+                              ? std::clamp(static_cast<int>(ph / pw * targetWidth), 1, 4 * targetWidth)
+                              : fallbackH;
 
             RenderedPage rp;
             rp.width = w;
@@ -1559,6 +1636,12 @@ namespace
             rp.bgra.resize(static_cast<size_t>(w) * h * 4);
             FPDF_BITMAP bmp =
                 FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA, rp.bgra.data(), w * 4);
+            if (!bmp)
+            {
+                FPDF_ClosePage(page);
+                out.push_back(BlankPage(w, h));
+                continue;
+            }
             FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);
             FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, 0);
             FPDFBitmap_Destroy(bmp);
@@ -1578,16 +1661,26 @@ namespace
         Windows::Foundation::IInspectable const&, RoutedEventArgs const&)
     {
         auto lifetime = get_strong();
-        Windows::Storage::Pickers::FileOpenPicker picker;
-        picker.FileTypeFilter().Append(L".pdf");
+        try
+        {
+            Windows::Storage::Pickers::FileOpenPicker picker;
+            picker.FileTypeFilter().Append(L".pdf");
 
-        HWND hwnd{};
-        this->try_as<::IWindowNative>()->get_WindowHandle(&hwnd);
-        picker.as<::IInitializeWithWindow>()->Initialize(hwnd);
+            auto windowNative = this->try_as<::IWindowNative>();
+            if (!windowNative) co_return;
+            HWND hwnd{};
+            winrt::check_hresult(windowNative->get_WindowHandle(&hwnd));
+            winrt::check_hresult(picker.as<::IInitializeWithWindow>()->Initialize(hwnd));
 
-        auto file = co_await picker.PickSingleFileAsync();
-        if (file)
-            LoadPdfAsync(std::filesystem::path{std::wstring{file.Path()}});
+            auto file = co_await picker.PickSingleFileAsync();
+            if (file)
+                LoadPdfAsync(std::filesystem::path{std::wstring{file.Path()}});
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            // An unhandled exception in fire_and_forget terminates the process.
+            StatusText().Text(e.message());
+        }
     }
 
     void MainWindow::OnDragOver(
@@ -1601,23 +1694,33 @@ namespace
         Windows::Foundation::IInspectable const&, DragEventArgs const& e)
     {
         auto lifetime = get_strong();
-        using Windows::ApplicationModel::DataTransfer::StandardDataFormats;
-        if (!e.DataView().Contains(StandardDataFormats::StorageItems())) co_return;
-        auto items = co_await e.DataView().GetStorageItemsAsync();
-        for (auto const& item : items)
+        try
         {
-            std::filesystem::path p{std::wstring{item.Path()}};
-            if (_wcsicmp(p.extension().c_str(), L".pdf") == 0)
+            using Windows::ApplicationModel::DataTransfer::StandardDataFormats;
+            if (!e.DataView().Contains(StandardDataFormats::StorageItems())) co_return;
+            auto items = co_await e.DataView().GetStorageItemsAsync();
+            for (auto const& item : items)
             {
-                LoadPdfAsync(p);
-                break;
+                std::filesystem::path p{std::wstring{item.Path()}};
+                if (_wcsicmp(p.extension().c_str(), L".pdf") == 0)
+                {
+                    LoadPdfAsync(p);
+                    break;
+                }
             }
+        }
+        catch (winrt::hresult_error const& e2)
+        {
+            StatusText().Text(e2.message());
         }
     }
 
     winrt::fire_and_forget MainWindow::LoadPdfAsync(std::filesystem::path path)
     {
         auto lifetime = get_strong();
+        const uint32_t generation = ++m_loadGeneration;  // stale loads bail out below
+        try
+        {
         FileInfoText().Text(L"Loading…");
         ThumbGrid().Items().Clear();
         m_thumbBorders.clear();
@@ -1631,14 +1734,30 @@ namespace
         std::vector<RenderedPage> pages;
 
         co_await winrt::resume_background();
-        pageCount = pdfsplit::GetPdfPageCount(path, error);
-        if (pageCount > 0) pages = RenderThumbnails(path, 140, error);
-
+        try
+        {
+            pageCount = pdfsplit::GetPdfPageCount(path, error);
+            if (pageCount > 0) pages = RenderThumbnails(path, 140, error);
+        }
+        catch (std::exception const& e)
+        {
+            // Never let a background exception escape fire_and_forget (process death);
+            // funnel it into the normal error path instead.
+            error = e.what();
+            pageCount = -1;
+        }
         co_await winrt::resume_foreground(DispatcherQueue());
+
+        if (generation != m_loadGeneration) co_return;  // superseded by a newer open
 
         if (pageCount <= 0)
         {
             FileInfoText().Text(winrt::to_hstring(error));
+            co_return;
+        }
+        if (static_cast<int>(pages.size()) != pageCount)
+        {
+            FileInfoText().Text(L"Failed to render page thumbnails.");
             co_return;
         }
 
@@ -1665,6 +1784,8 @@ namespace
 
             SoftwareBitmapSource source;
             co_await source.SetBitmapAsync(bmp);
+            // SetBitmapAsync yields to the message loop — another open may have started.
+            if (generation != m_loadGeneration) co_return;
 
             Image img;
             img.Source(source);
@@ -1692,8 +1813,15 @@ namespace
 
         PagesBox().IsEnabled(true);
         UpdateHighlights();
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            FileInfoText().Text(e.message());
+        }
     }
 ```
+
+(The outer try block is deliberately not re-indented so the diff against Step 2's structure stays readable; format however clang-format settles it.)
 
 Also add `#include <microsoft.ui.xaml.window.h>` (for `IWindowNative`) next to the other includes at the top of the file.
 
@@ -1766,6 +1894,8 @@ git commit -m "feat: open PDF via picker/drag-drop with thumbnail grid"
         Windows::Foundation::IInspectable const&, RoutedEventArgs const&)
     {
         auto lifetime = get_strong();
+        try
+        {
         const auto groups = m_groups;
         const auto source = m_sourcePath;
         const bool merge = MergeMode().IsChecked().Value();
@@ -1777,13 +1907,20 @@ git commit -m "feat: open PDF via picker/drag-drop with thumbnail grid"
 
         pdfsplit::SplitResult result;
         co_await winrt::resume_background();
-        result = pdfsplit::SplitPdf(
-            source, groups,
-            merge ? pdfsplit::SplitMode::SingleFile : pdfsplit::SplitMode::SeparateFiles,
-            outDir);
+        try
+        {
+            result = pdfsplit::SplitPdf(
+                source, groups,
+                merge ? pdfsplit::SplitMode::SingleFile
+                      : pdfsplit::SplitMode::SeparateFiles,
+                outDir);
+        }
+        catch (std::exception const& e)
+        {
+            result.error = e.what();
+        }
         co_await winrt::resume_foreground(DispatcherQueue());
 
-        ExtractButton().IsEnabled(true);
         if (result.ok())
         {
             m_lastOutputDir = outDir;
@@ -1794,6 +1931,21 @@ git commit -m "feat: open PDF via picker/drag-drop with thumbnail grid"
         else
         {
             StatusText().Text(winrt::to_hstring(result.error));
+            if (!result.createdFiles.empty())
+            {
+                // Partial extraction: some files exist — let the user get at them.
+                m_lastOutputDir = outDir;
+                OpenFolderLink().Visibility(Visibility::Visible);
+            }
+        }
+        // Re-validate instead of blindly re-enabling: the range text and mode
+        // stayed editable while the background split ran.
+        UpdateHighlights();
+        }
+        catch (winrt::hresult_error const& e)
+        {
+            StatusText().Text(e.message());
+            UpdateHighlights();
         }
     }
 
