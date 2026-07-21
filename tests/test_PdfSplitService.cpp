@@ -82,6 +82,28 @@ TEST_CASE("SplitPdf reports a corrupt source") {
     CHECK_FALSE(res.ok());
 }
 
+TEST_CASE("SplitPdf rejects invalid ranges without touching disk") {
+    const auto dir = FreshDir("invalidrange");
+    const auto pdf = dir / "src.pdf";
+    testpdf::MakeTestPdf(pdf, 3);
+    const auto out = dir / "OutputPdfs";
+
+    CHECK_FALSE(SplitPdf(pdf, {{0, 1}}, SplitMode::SeparateFiles, out).ok());
+    CHECK_FALSE(SplitPdf(pdf, {{3, 2}}, SplitMode::SeparateFiles, out).ok());
+    CHECK_FALSE(SplitPdf(pdf, {{1, 99}}, SplitMode::SeparateFiles, out).ok());
+    CHECK_FALSE(fs::exists(out));
+}
+
+TEST_CASE("GetPdfPageCount clears a stale error from the caller") {
+    const auto dir = FreshDir("staleerr");
+    const auto pdf = dir / "src.pdf";
+    testpdf::MakeTestPdf(pdf, 2);
+
+    std::string err = "leftover from a previous failure";
+    CHECK(GetPdfPageCount(pdf, err) == 2);
+    CHECK(err.empty());
+}
+
 TEST_CASE("SplitPdf with no groups is an error") {
     const auto dir = FreshDir("nogroups");
     const auto pdf = dir / "src.pdf";

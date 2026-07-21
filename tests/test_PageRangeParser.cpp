@@ -31,6 +31,12 @@ TEST_CASE("empty tokens are tolerated") {
     CHECK(ParsePageRanges("1,,2", 12).ok());
 }
 
+TEST_CASE("CRLF from pasted text is tolerated") {
+    auto r = ParsePageRanges("1-3,\r\n7\r", 12);
+    REQUIRE(r.ok());
+    REQUIRE(r.groups == Groups{{1, 3}, {7, 7}});
+}
+
 TEST_CASE("duplicates are allowed") {
     auto r = ParsePageRanges("3,3", 12);
     REQUIRE(r.ok());

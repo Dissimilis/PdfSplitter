@@ -1,6 +1,9 @@
 #include <pdfsplit/PageRangeParser.h>
 #include <pdfsplit/PdfSplitService.h>
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -10,8 +13,15 @@ using namespace pdfsplit;
 
 namespace {
 
+// Core error strings and output paths are UTF-8; print them as-is on a UTF-8
+// console instead of mixing wcout (whose codepage conversion garbles them).
+std::string PathToUtf8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
 int Usage() {
-    std::wcout << LR"(Usage: pdfsplit <input.pdf> [options]
+    std::cout << R"(Usage: pdfsplit <input.pdf> [options]
 
   (no options)         print the page count and exit
   --pages "1-3, 7"     pages/groups to extract
@@ -33,6 +43,7 @@ std::string Narrow(const std::wstring& w) {
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+    ::SetConsoleOutputCP(CP_UTF8);
     if (argc < 2) return Usage();
 
     const fs::path input = argv[1];
@@ -73,6 +84,6 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "Error: " << res.error << "\n";
         return 1;
     }
-    for (const auto& f : res.createdFiles) std::wcout << f.c_str() << L"\n";
+    for (const auto& f : res.createdFiles) std::cout << PathToUtf8(f) << "\n";
     return 0;
 }

@@ -37,6 +37,20 @@ namespace
         return rp;
     }
 
+    // RAII guards so PDFium handles are released even if an allocation throws.
+    struct ScopedDoc
+    {
+        FPDF_DOCUMENT doc = nullptr;
+        ~ScopedDoc() { if (doc) FPDF_CloseDocument(doc); }
+        explicit operator bool() const { return doc != nullptr; }
+    };
+    struct ScopedPage
+    {
+        FPDF_PAGE page = nullptr;
+        ~ScopedPage() { if (page) FPDF_ClosePage(page); }
+        explicit operator bool() const { return page != nullptr; }
+    };
+
     // Renders every page at targetWidth px wide — always exactly pageCount entries.
     // Call on a background thread only.
     std::vector<RenderedPage> RenderThumbnails(const std::filesystem::path& path,
@@ -50,25 +64,29 @@ namespace
         std::vector<char> bytes{std::istreambuf_iterator<char>(f),
                                 std::istreambuf_iterator<char>()};
 
-        FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
+        // PDFium is not thread-safe; overlapping loads/extractions must serialize.
+        const std::lock_guard lock(pdfsplit::PdfiumMutex());
+        ScopedDoc doc{FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr)};
         if (!doc) { error = "Could not open the PDF."; return out; }
 
-        const int count = FPDF_GetPageCount(doc);
+        const int count = FPDF_GetPageCount(doc.doc);
         const int fallbackH = targetWidth * 4 / 3;
         for (int i = 0; i < count; ++i)
         {
-            FPDF_PAGE page = FPDF_LoadPage(doc, i);
+            ScopedPage page{FPDF_LoadPage(doc.doc, i)};
             if (!page)
             {
                 out.push_back(BlankPage(targetWidth, fallbackH));
                 continue;
             }
-            const double pw = FPDF_GetPageWidthF(page);
-            const double ph = FPDF_GetPageHeightF(page);
+            const double pw = FPDF_GetPageWidthF(page.page);
+            const double ph = FPDF_GetPageHeightF(page.page);
             const int w = targetWidth;
+            // Clamp in floating point BEFORE the int cast: an absurd aspect ratio
+            // would make the unclamped float-to-int conversion undefined behavior.
             const int h = (pw > 0 && ph > 0)
-                              ? std::clamp(static_cast<int>(ph / pw * targetWidth), 1,
-                                           4 * targetWidth)
+                              ? static_cast<int>(std::clamp(ph / pw * targetWidth, 1.0,
+                                                            4.0 * targetWidth))
                               : fallbackH;
 
             RenderedPage rp;
@@ -79,17 +97,14 @@ namespace
                 FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA, rp.bgra.data(), w * 4);
             if (!bmp)
             {
-                FPDF_ClosePage(page);
                 out.push_back(BlankPage(w, h));
                 continue;
             }
             FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);
-            FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, 0);
+            FPDF_RenderPageBitmap(bmp, page.page, 0, 0, w, h, 0, 0);
             FPDFBitmap_Destroy(bmp);
-            FPDF_ClosePage(page);
             out.push_back(std::move(rp));
         }
-        FPDF_CloseDocument(doc);
         return out;
     }
 
@@ -102,7 +117,11 @@ namespace
             bool await_ready() const noexcept { return false; }
             void await_suspend(std::coroutine_handle<> handle) const
             {
-                queue.TryEnqueue([handle] { handle.resume(); });
+                // If the dispatcher is shutting down (window closed mid-operation),
+                // TryEnqueue fails and the handle would never resume — destroy the
+                // suspended coroutine so its frame (and window reference) unwind.
+                if (!queue.TryEnqueue([handle] { handle.resume(); }))
+                    handle.destroy();
             }
             void await_resume() const noexcept {}
         };
@@ -389,6 +408,9 @@ namespace winrt::PdfSplitterApp::implementation
         Windows::Foundation::IInspectable const&, RoutedEventArgs const&)
     {
         auto lifetime = get_strong();
+        // Tie this extraction to the currently loaded document: if the user opens
+        // another PDF while we run, skip all UI updates on completion.
+        const uint32_t generation = m_loadGeneration;
         try
         {
             const auto groups = m_groups;
@@ -416,6 +438,8 @@ namespace winrt::PdfSplitterApp::implementation
                 result.error = e.what();
             }
             co_await ResumeForeground(dispatcher);
+
+            if (generation != m_loadGeneration) co_return;  // a different PDF is loaded now
 
             if (result.ok())
             {
@@ -449,8 +473,11 @@ namespace winrt::PdfSplitterApp::implementation
     void MainWindow::OnOpenFolderClicked(
         Windows::Foundation::IInspectable const&, RoutedEventArgs const&)
     {
-        if (!m_lastOutputDir.empty())
-            ShellExecuteW(nullptr, L"open", m_lastOutputDir.c_str(), nullptr, nullptr,
-                          SW_SHOWNORMAL);
+        if (m_lastOutputDir.empty()) return;
+        const auto result = ShellExecuteW(nullptr, L"open", m_lastOutputDir.c_str(),
+                                          nullptr, nullptr, SW_SHOWNORMAL);
+        // ShellExecute returns a fake HINSTANCE; values <= 32 are error codes.
+        if (reinterpret_cast<INT_PTR>(result) <= 32)
+            StatusText().Text(L"Could not open the output folder (was it deleted?)");
     }
 }

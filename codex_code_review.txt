@@ -1,0 +1,61 @@
+## High
+
+1. PDFium is called concurrently despite explicitly being non-thread-safe. [MainWindow.xaml.cpp:224](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:224), [MainWindow.xaml.cpp:244](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:244), [MainWindow.xaml.cpp:405](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:405), [fpdfview.h:11](C:/code/PdfSplitter/third_party/pdfium/include/fpdfview.h:11)
+
+   Every load and extraction is dispatched independently to the thread pool, with no PDFium mutex. `m_loadGeneration` prevents stale UI updates but does not cancel stale rendering. Rapidly opening/dropping two PDFs, or opening a new PDF while extraction is running, can execute `FPDF_LoadMemDocument64`, rendering, importing, and saving simultaneously. PDFium’s bundled header requires callers to serialize all API calls; violating this can cause crashes, corrupted output, or incorrect `FPDF_GetLastError()` results.
+
+2. Input size and thumbnail work are unbounded, allowing hostile or simply huge PDFs to exhaust memory/CPU. [PdfSplitService.cpp:22](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:22), [MainWindow.xaml.cpp:48](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:48), [MainWindow.xaml.cpp:58](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:58), [MainWindow.xaml.cpp:77](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:77)
+
+   Both core operations and thumbnail rendering read the complete PDF into a `std::vector`. The GUI then retains every rendered page bitmap until the whole document is rendered. A multi-gigabyte PDF or a PDF declaring hundreds of thousands of pages can exhaust address space or keep a worker busy indefinitely. The CLI has no exception boundary, so `std::bad_alloc` terminates it. Superseded GUI loads continue consuming resources even after `m_loadGeneration` makes their results irrelevant.
+
+3. Output-name collision handling has a check-then-open race and the final open truncates existing files. [PdfSplitService.cpp:76](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:76), [PdfSplitService.cpp:94](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:94)
+
+   `UniqueOutputPath()` checks `exists()`, then `std::ofstream` opens the selected path without exclusive-create semantics. Two application instances extracting the same source can both choose `src_p1.pdf` and write to it concurrently, producing corruption. A local process that can write to the output directory can also create that file or a reparse point after the check, causing an existing/redirected target to be truncated despite the documented collision-suffix behavior.
+
+4. Release tooling trusts and ships unauthenticated executable dependencies, including predictable cached files in `%TEMP%`. [get-deps.ps1:6](C:/code/PdfSplitter/tools/get-deps.ps1:6), [get-deps.ps1:11](C:/code/PdfSplitter/tools/get-deps.ps1:11), [make-single-exe.ps1:14](C:/code/PdfSplitter/tools/make-single-exe.ps1:14), [make-single-exe.ps1:24](C:/code/PdfSplitter/tools/make-single-exe.ps1:24), [make-single-exe.ps1:65](C:/code/PdfSplitter/tools/make-single-exe.ps1:65)
+
+   PDFium and the 7-Zip SFX stub are downloaded without a hash or signature check. More directly, if `%TEMP%\7zSD-asinvoker.sfx` already exists, the packaging script trusts it without even re-embedding/verifying the manifest and prepends it to the shipped `PdfSplitter.exe`. A compromised download, stale build artifact, or malicious same-user process that plants that predictable file can inject code into the distributed executable.
+
+## Medium
+
+5. Opening another document races with extraction, and extraction completion updates the wrong document’s UI. [MainWindow.xaml.cpp:227](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:227), [MainWindow.xaml.cpp:324](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:324), [MainWindow.xaml.cpp:388](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:388), [MainWindow.xaml.cpp:420](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:420)
+
+   Extraction has no operation generation/source check. Start extracting PDF A, then open PDF B. Once B loads, `UpdateHighlights()` can re-enable Extract using the old range text. When A finishes, it overwrites B’s status and `m_lastOutputDir`; “Open output folder” can therefore open A’s directory while B is displayed. It can also enable a second extraction, contributing to the concurrent-PDFium and output-write races above.
+
+6. Manual PDFium ownership leaks documents/pages on C++ exception paths. [MainWindow.xaml.cpp:53](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:53), [MainWindow.xaml.cpp:60](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:60), [MainWindow.xaml.cpp:77](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:77), [PdfSplitService.cpp:87](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:87), [PdfSplitService.cpp:143](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:143)
+
+   Handles are raw and closed only at the normal tail. For example, if `rp.bgra.resize()` or a later `push_back()` throws, the current page and document are not closed; the outer coroutine catches `std::exception` and keeps the process alive with leaked PDFium objects. Similarly, an allocation/filesystem exception after `FPDF_CreateNewDocument()` or after loading the source bypasses the corresponding close. Repeated failed loads under memory pressure accumulate native resources.
+
+7. `SplitPdf` does not validate its public `PageRange` input and misreports import failures as write failures. [PdfSplitService.cpp:136](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:136), [PdfSplitService.cpp:92](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:92), [PdfSplitService.cpp:100](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:100)
+
+   It checks only that the vector is nonempty. A direct caller can pass page zero, a reversed range, or pages beyond the source count. `FPDF_ImportPages` then receives the invalid string, and if it rejects it, the service reports “Failed to write …” even though no output stream was opened. This loses the actual failure category and makes the core API unsafe unless every caller remembers to invoke the parser first.
+
+8. `GetPdfPageCount` treats a caller’s stale error text as a new failure. [PdfSplitService.cpp:115](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:115), [PdfSplitService.cpp:118](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:118)
+
+   The function never clears `error`. Calling it with `error` already nonempty causes a successfully read PDF to return `-1` at line 118 without trying PDFium. Reusing one error variable after an earlier failure therefore makes all later valid files appear to fail.
+
+9. Individual page-load and bitmap-creation failures are silently presented as valid blank pages. [MainWindow.xaml.cpp:60](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:60), [MainWindow.xaml.cpp:80](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:80)
+
+   A damaged page for which `FPDF_LoadPage` fails, or a bitmap allocation failure, becomes an all-white thumbnail and no warning is retained. The document is still enabled for extraction. A user can therefore mistake a failed preview for an actually blank page and receive no indication that the source is partially corrupt or rendering ran out of resources.
+
+10. Selected-page state and asynchronous results are not exposed through UI Automation. [MainWindow.xaml:20](C:/code/PdfSplitter/gui/MainWindow.xaml:20), [MainWindow.xaml:38](C:/code/PdfSplitter/gui/MainWindow.xaml:38), [MainWindow.xaml:51](C:/code/PdfSplitter/gui/MainWindow.xaml:51), [MainWindow.xaml.cpp:381](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:381)
+
+   Thumbnail “selection” is only a border-color change on a `GridView` whose selection is disabled, so UIA exposes no selected state for screen-reader users. Validation and completion/error status are ordinary `TextBlock`s without live-region behavior. A screen-reader user editing page ranges or waiting for extraction receives neither the visual selection feedback nor an automatic completion/failure announcement.
+
+11. **UNVERIFIED triggerability:** thumbnail aspect-ratio conversion can invoke undefined behavior before clamping. [MainWindow.xaml.cpp:66](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:66), [MainWindow.xaml.cpp:70](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:70)
+
+   The result of `ph / pw * targetWidth` is cast to `int` before `std::clamp`. If PDFium returns a positive ratio outside the representable `int` range, the floating-to-integer conversion is undefined; the clamp cannot repair it afterward. A PDF with an extreme media box/user-unit ratio is the prospective scenario, but whether this PDFium build clamps dimensions first cannot be verified from this repository alone.
+
+## Low
+
+12. The purported non-ASCII filename test contains only ASCII characters. [test_PdfSplitService.cpp:128](C:/code/PdfSplitter/tests/test_PdfSplitService.cpp:128), [test_PdfSplitService.cpp:130](C:/code/PdfSplitter/tests/test_PdfSplitService.cpp:130)
+
+   `L"azuolas.pdf"` does not test Unicode path preservation or require `/utf-8`. A regression affecting a real name such as `ąžuolas.pdf`, surrogate pairs, or characters outside the active ANSI code page would pass this test suite unnoticed.
+
+13. UTF-8 path errors are emitted through a narrow Windows console stream without configuring UTF-8. [PdfSplitService.cpp:17](C:/code/PdfSplitter/core/src/PdfSplitService.cpp:17), [main.cpp:54](C:/code/PdfSplitter/cli/main.cpp:54), [main.cpp:73](C:/code/PdfSplitter/cli/main.cpp:73)
+
+   The core deliberately produces UTF-8, but the CLI writes it to `std::cerr`. Under a non-UTF-8 Windows console code page, a missing path such as `C:\PDF\ąžuolas.pdf` is displayed as mojibake. Redirected output remains UTF-8, so the failure depends on the console configuration.
+
+14. “Open output folder” discards launch failures. [MainWindow.xaml.cpp:449](C:/code/PdfSplitter/gui/MainWindow.xaml.cpp:449)
+
+   `ShellExecuteW`’s return value is ignored. If the directory was deleted, access was revoked, or shell launching fails, clicking the link produces no error and leaves the user with no explanation.

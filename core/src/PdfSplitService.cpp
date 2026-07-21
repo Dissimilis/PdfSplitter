@@ -12,6 +12,15 @@
 namespace pdfsplit {
 namespace {
 
+// Closes a PDFium document even when an exception unwinds past it.
+struct ScopedDocument {
+    FPDF_DOCUMENT doc = nullptr;
+    ~ScopedDocument() {
+        if (doc) FPDF_CloseDocument(doc);
+    }
+    explicit operator bool() const { return doc != nullptr; }
+};
+
 // UTF-8 for error messages; .string() would use the ANSI codepage and can
 // throw/mangle on non-ASCII filenames.
 std::string PathToUtf8(const std::filesystem::path& p) {
@@ -84,19 +93,19 @@ std::filesystem::path UniqueOutputPath(const std::filesystem::path& dir,
 // Imports `pageRange` (e.g. "2-3" or "2-3,7") from source into a new PDF at outFile.
 bool SavePages(FPDF_DOCUMENT source, const std::string& pageRange,
                const std::filesystem::path& outFile, std::string& error) {
-    FPDF_DOCUMENT dest = FPDF_CreateNewDocument();
+    ScopedDocument dest{FPDF_CreateNewDocument()};
     if (!dest) {
         error = "Failed to create output document.";
         return false;
     }
-    bool ok = FPDF_ImportPages(dest, source, pageRange.c_str(), 0);
-    if (ok) {
-        FileWriter writer(outFile);
-        ok = writer.stream && FPDF_SaveAsCopy(dest, &writer, FPDF_NO_INCREMENTAL);
-        writer.stream.flush();          // surface buffered-write failures (disk full etc.)
-        ok = ok && writer.stream.good();
+    if (!FPDF_ImportPages(dest.doc, source, pageRange.c_str(), 0)) {
+        error = "Failed to extract pages " + pageRange + " from the source PDF.";
+        return false;
     }
-    FPDF_CloseDocument(dest);
+    FileWriter writer(outFile);
+    bool ok = writer.stream && FPDF_SaveAsCopy(dest.doc, &writer, FPDF_NO_INCREMENTAL);
+    writer.stream.flush();          // surface buffered-write failures (disk full etc.)
+    ok = ok && writer.stream.good();
     if (!ok) {
         error = "Failed to write " + PathToUtf8(outFile);
         std::error_code ec;
@@ -112,18 +121,23 @@ void EnsurePdfiumInitialized() {
     std::call_once(once, [] { FPDF_InitLibrary(); });
 }
 
+std::mutex& PdfiumMutex() {
+    static std::mutex m;
+    return m;
+}
+
 int GetPdfPageCount(const std::filesystem::path& pdf, std::string& error) {
     EnsurePdfiumInitialized();
+    error.clear();
     const auto bytes = ReadFileBytes(pdf, error);
     if (!error.empty()) return -1;
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
+    const std::lock_guard lock(PdfiumMutex());
+    ScopedDocument doc{FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr)};
     if (!doc) {
         error = LoadErrorText();
         return -1;
     }
-    const int count = FPDF_GetPageCount(doc);
-    FPDF_CloseDocument(doc);
-    return count;
+    return FPDF_GetPageCount(doc.doc);
 }
 
 SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
@@ -140,17 +154,27 @@ SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
 
     const auto bytes = ReadFileBytes(sourcePdf, result.error);
     if (!result.error.empty()) return result;
-    FPDF_DOCUMENT source = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
+    const std::lock_guard lock(PdfiumMutex());
+    ScopedDocument source{FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr)};
     if (!source) {
         result.error = LoadErrorText();
         return result;
+    }
+
+    // Don't trust callers to have run the parser: reject invalid ranges here too.
+    const int pageCount = FPDF_GetPageCount(source.doc);
+    for (const auto& g : groups) {
+        if (g.first < 1 || g.last < g.first || g.last > pageCount) {
+            result.error = "Invalid page range " + GroupToRangeString(g) +
+                           " (document has " + std::to_string(pageCount) + " pages)";
+            return result;
+        }
     }
 
     std::error_code ec;
     std::filesystem::create_directories(outputDir, ec);
     if (ec) {
         result.error = "Cannot create output folder: " + PathToUtf8(outputDir);
-        FPDF_CloseDocument(source);
         return result;
     }
 
@@ -163,13 +187,14 @@ SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
             ranges += GroupToRangeString(g);
         }
         const auto outFile = UniqueOutputPath(outputDir, stem + L"_extracted");
-        if (SavePages(source, ranges, outFile, result.error))
+        if (SavePages(source.doc, ranges, outFile, result.error))
             result.createdFiles.push_back(outFile);
     } else {
         for (const auto& g : groups) {
             const auto outFile =
                 UniqueOutputPath(outputDir, stem + Widen(GroupFileSuffix(g)));
-            if (!SavePages(source, GroupToRangeString(g), outFile, result.error)) break;
+            if (!SavePages(source.doc, GroupToRangeString(g), outFile, result.error))
+                break;
             result.createdFiles.push_back(outFile);
         }
     }
@@ -179,7 +204,6 @@ SplitResult SplitPdf(const std::filesystem::path& sourcePdf,
         result.error += " (" + std::to_string(result.createdFiles.size()) +
                         " file(s) were already written before the failure)";
 
-    FPDF_CloseDocument(source);
     return result;
 }
 

@@ -2,6 +2,7 @@
 #include "PageRangeParser.h"
 
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,11 @@ struct SplitResult {
 // Idempotent PDFium init; safe to call from any code before direct PDFium use.
 // GetPdfPageCount/SplitPdf call it themselves.
 void EnsurePdfiumInitialized();
+
+// PDFium is not thread-safe. GetPdfPageCount/SplitPdf lock this themselves;
+// any other code calling PDFium directly (e.g. thumbnail rendering) must hold
+// it for the whole open-use-close sequence.
+std::mutex& PdfiumMutex();
 
 // Returns the page count, or -1 with `error` set
 // (missing file / corrupt PDF / password-protected PDF).

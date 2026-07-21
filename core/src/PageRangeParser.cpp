@@ -7,9 +7,11 @@ namespace pdfsplit {
 namespace {
 
 std::string Trim(const std::string& s) {
-    const size_t b = s.find_first_not_of(" \t");
+    // \r\n show up in text pasted from emails/editors with CRLF wrapping.
+    constexpr const char* kWhitespace = " \t\r\n";
+    const size_t b = s.find_first_not_of(kWhitespace);
     if (b == std::string::npos) return "";
-    const size_t e = s.find_last_not_of(" \t");
+    const size_t e = s.find_last_not_of(kWhitespace);
     return s.substr(b, e - b + 1);
 }
 
