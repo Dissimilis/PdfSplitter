@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch dependencies
+        run: .\tools\get-deps.ps1
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build core, CLI and tests
+        run: cmake --build build --config Release
+
+      - name: Run unit tests
+        run: build\bin\Release\tests.exe --reporter console
+
+      - name: CLI smoke test
+        run: |
+          $out = build\bin\Release\pdfsplit.exe samples\tracemonkey.pdf
+          if ($out -notmatch '^\d+ pages$') { throw "unexpected output: $out" }
+          build\bin\Release\pdfsplit.exe samples\tracemonkey.pdf --pages "1-3, 7"
+          $count = build\bin\Release\pdfsplit.exe samples\OutputPdfs\tracemonkey_p1-3.pdf
+          if ($count -ne '3 pages') { throw "expected 3 pages, got: $count" }
+
+# The WinUI 3 GUI is not built here: hosted runners lack the v143 UWP x64
+# MSBuild targets (ComponentGroup.UWP.BuildTools) the C++ WinUI project
+# type requires, and installing them takes longer than the rest of the job.

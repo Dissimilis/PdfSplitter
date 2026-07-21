@@ -3,12 +3,13 @@ build/
 x64/
 obj/
 Generated Files/
+dist/
 *.user
 .vs/
 
-# Fetched dependencies (run tools/get-deps.ps1)
+# Fetched dependencies and test samples (run tools/get-deps.ps1)
 third_party/
+samples/
 
 # App output folders created during manual testing
 OutputPdfs/
-dist/

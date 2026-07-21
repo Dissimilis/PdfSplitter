@@ -14,6 +14,20 @@ if (-not (Test-Path (Join-Path $pdfiumDir 'bin\pdfium.dll'))) {
     Write-Host "PDFium fetched -> $pdfiumDir"
 } else { Write-Host 'PDFium already present.' }
 
+# --- Sample PDFs for manual / e2e testing (not redistributed with the repo) ---
+$samplesDir = Join-Path $root 'samples'
+New-Item -ItemType Directory -Force $samplesDir | Out-Null
+$samples = @{
+    'tracemonkey.pdf'   = 'https://raw.githubusercontent.com/mozilla/pdf.js/master/web/compressed.tracemonkey-pldi-09.pdf'
+    'dummy.pdf'         = 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf'
+    'somatosensory.pdf' = 'https://css4.pub/2015/textbook/somatosensory.pdf'
+    'drylab.pdf'        = 'https://css4.pub/2017/newsletter/drylab.pdf'
+}
+foreach ($name in $samples.Keys) {
+    $dest = Join-Path $samplesDir $name
+    if (-not (Test-Path $dest)) { curl.exe -sL -o $dest $samples[$name]; Write-Host "Fetched sample $name" }
+}
+
 # --- Catch2 v3 amalgamated (tests only) ---
 $catchDir = Join-Path $root 'tests\catch2'
 New-Item -ItemType Directory -Force $catchDir | Out-Null

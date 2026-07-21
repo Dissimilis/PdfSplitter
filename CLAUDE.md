@@ -29,10 +29,11 @@ The source PDF is never modified.
 - `gui/` — WinUI 3 app (`PdfSplitterApp`), thin code-behind over `core`. Built with its own vcxproj
   (WinUI can't reasonably be built from CMake); it compiles `core/src/*.cpp` directly.
 - `tests/` — Catch2 (amalgamated) unit tests for core; tests generate their own tiny PDFs via PDFium.
-- `samples/` — real downloaded PDFs for manual/e2e testing (tracemonkey.pdf ≈14 pages, dummy.pdf 1 page,
-  somatosensory.pdf, drylab.pdf). Committed; do not modify them.
+- `samples/` — real PDFs for manual/e2e testing (tracemonkey.pdf 14 pages, dummy.pdf 1 page,
+  somatosensory.pdf 4 pages, drylab.pdf 3 pages). Gitignored (third-party documents, not ours to
+  redistribute); fetched by `tools/get-deps.ps1`.
 - `third_party/pdfium/` — prebuilt PDFium (gitignored; fetched by `tools/get-deps.ps1`).
-- `plan.md` — the implementation plan. Follow it task by task.
+- `docs/plan.md` — the original implementation plan (historical; implementation is complete).
 
 ## Build & test
 
