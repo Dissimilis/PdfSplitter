@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Fetch dependencies
         run: .\tools\get-deps.ps1
