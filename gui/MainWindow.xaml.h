@@ -22,6 +22,9 @@ namespace winrt::PdfSplitterApp::implementation
         void OnPagesTextChanged(
             winrt::Windows::Foundation::IInspectable const&,
             winrt::Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
+        void OnSplitAllClicked(
+            winrt::Windows::Foundation::IInspectable const&,
+            winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         winrt::fire_and_forget OnExtractClicked(
             winrt::Windows::Foundation::IInspectable const&,
             winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);

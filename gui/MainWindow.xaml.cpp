@@ -231,6 +231,7 @@ namespace winrt::PdfSplitterApp::implementation
             ThumbGrid().Items().Clear();
             m_thumbBorders.clear();
             PagesBox().IsEnabled(false);
+            SplitAllButton().IsEnabled(false);
             ExtractButton().IsEnabled(false);
             OpenFolderLink().Visibility(Visibility::Collapsed);
             StatusText().Text(L"");
@@ -321,6 +322,7 @@ namespace winrt::PdfSplitterApp::implementation
             }
 
             PagesBox().IsEnabled(true);
+            SplitAllButton().IsEnabled(true);
             UpdateHighlights();
         }
         catch (winrt::hresult_error const& e)
@@ -334,6 +336,21 @@ namespace winrt::PdfSplitterApp::implementation
         Controls::TextChangedEventArgs const&)
     {
         UpdateHighlights();
+    }
+
+    void MainWindow::OnSplitAllClicked(
+        Windows::Foundation::IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_pageCount <= 0) return;
+        std::wstring text;
+        for (int p = 1; p <= m_pageCount; ++p)
+        {
+            if (!text.empty()) text += L", ";
+            text += std::to_wstring(p);
+        }
+        // Each page as its own group only splits when in separate-files mode.
+        SeparateMode().IsChecked(true);
+        PagesBox().Text(text);  // TextChanged fires UpdateHighlights
     }
 
     void MainWindow::UpdateHighlights()
