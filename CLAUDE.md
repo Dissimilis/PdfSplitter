@@ -33,7 +33,6 @@ The source PDF is never modified.
   somatosensory.pdf 4 pages, drylab.pdf 3 pages). Gitignored (third-party documents, not ours to
   redistribute); fetched by `tools/get-deps.ps1`.
 - `third_party/pdfium/` — prebuilt PDFium (gitignored; fetched by `tools/get-deps.ps1`).
-- `docs/plan.md` — the original implementation plan (historical; implementation is complete).
 
 ## Build & test
 
