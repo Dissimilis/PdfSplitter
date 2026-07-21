@@ -38,3 +38,13 @@ $cfg = ";!@Install@!UTF-8!`nTitle=`"PDF Splitter`"`nGUIMode=`"2`"`nRunProgram=`"
 $out = Join-Path $dist 'PdfSplitter.exe'
 cmd /c "copy /b `"$sfx`" + `"$config`" + `"$archive`" `"$out`"" | Out-Null
 '{0}: {1:N1} MB' -f $out, ((Get-Item $out).Length / 1MB)
+
+# Deliver to a USB stick when one is plugged in.
+$usb = Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } | Select-Object -First 1
+if ($usb) {
+    $dest = "$($usb.DriveLetter):\PdfSplitter.exe"
+    Copy-Item $out $dest -Force
+    "copied to $dest ($($usb.FileSystemLabel))"
+} else {
+    'no removable drive found - exe left in dist\ only'
+}
