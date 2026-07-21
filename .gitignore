@@ -1,6 +1,7 @@
 # Build output
 build/
 x64/
+obj/
 Generated Files/
 *.user
 .vs/

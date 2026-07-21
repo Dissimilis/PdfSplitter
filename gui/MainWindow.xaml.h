@@ -1,5 +1,5 @@
 #pragma once
-#include "MainWindow.xaml.g.h"
+#include "MainWindow.g.h"
 
 #include <pdfsplit/PageRangeParser.h>
 #include <pdfsplit/PdfSplitService.h>
@@ -12,6 +12,9 @@ namespace winrt::PdfSplitterApp::implementation
     struct MainWindow : MainWindowT<MainWindow>
     {
         MainWindow();
+
+        // Loads a PDF passed on the command line ("Open with" support).
+        void OpenFile(std::filesystem::path path) { LoadPdfAsync(std::move(path)); }
 
         winrt::fire_and_forget OnOpenClicked(
             winrt::Windows::Foundation::IInspectable const&,

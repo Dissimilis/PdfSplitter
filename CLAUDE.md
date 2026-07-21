@@ -46,9 +46,22 @@ cmake --build build --config Debug
 build\bin\Debug\tests.exe                 # run unit tests
 build\bin\Debug\pdfsplit.exe samples\tracemonkey.pdf --pages "1-3, 7"
 
-# GUI (msbuild, from a VS dev shell)
-msbuild gui\PdfSplitterApp.vcxproj /restore /p:Configuration=Debug /p:Platform=x64
+# GUI (msbuild; full path works from any shell)
+& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" `
+    gui\PdfSplitterApp.vcxproj /restore /p:Configuration=Debug /p:Platform=x64
+# exe lands in gui\x64\Debug\PdfSplitterApp\PdfSplitterApp.exe
+# it also accepts a PDF path as its first argument ("Open with" support)
 ```
+
+Toolchain notes (hard-won):
+- Requires VS 2022 Build Tools with the C++ workload **plus** `Microsoft.VisualStudio.ComponentGroup.UWP.BuildTools`
+  — that component carries the `Application Type\Windows Store` x64 MSBuild targets the C++ WinUI 3
+  project type needs. Without it the build fails with "OutputPath property is not set".
+- The vcxproj pins `NuGetTargetMoniker=native,Version=v0.0` + `RuntimeIdentifiers`/`NuGetRuntimeIdentifier`:
+  NuGet restore computes TFM `native` for vcxproj while the Store application type defaults the
+  build-time resolver to `UAP` — those overrides align them. Do not remove them.
+- The code-behind header includes `MainWindow.g.h` (cppwinrt), which chains to `MainWindow.xaml.g.h` —
+  never include the `.xaml.g.h` directly.
 
 ## Conventions
 
