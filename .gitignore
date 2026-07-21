@@ -1,0 +1,12 @@
+# Build output
+build/
+x64/
+Generated Files/
+*.user
+.vs/
+
+# Fetched dependencies (run tools/get-deps.ps1)
+third_party/
+
+# App output folders created during manual testing
+OutputPdfs/
